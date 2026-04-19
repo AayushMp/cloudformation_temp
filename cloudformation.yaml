@@ -1,0 +1,492 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SynthDilogQA - Synthetic Dialog & QA Data Generation Pipeline.
+  AWS Marketplace Container Product.
+  Deploys an ECS Fargate service running the SOP Pipeline API, a Lambda
+  function that triggers an Amazon MWAA DAG when a new SOP document is
+  uploaded to your S3 bucket, and wires the S3 bucket notification automatically.
+
+# ?????????????????????????????????????????????????????????????
+# Metadata ? Console parameter grouping & labels
+# ?????????????????????????????????????????????????????????????
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Container Image"
+        Parameters: [ContainerImageUri]
+      - Label:
+          default: "Networking"
+        Parameters: [VpcId, ECSSubnetIds, ECSSecurityGroupId]
+      - Label:
+          default: "Storage ? S3"
+        Parameters: [S3BucketName]
+      - Label:
+          default: "Database ? RDS Credentials"
+        Parameters: [DBPasswordSecretArn]
+      - Label:
+          default: "Amazon MWAA"
+        Parameters: [MWAAEnvName, DagId]
+
+    ParameterLabels:
+      ContainerImageUri:     { default: "Container Image URI (AWS Marketplace-provided)" }
+      VpcId:                 { default: "VPC ID" }
+      ECSSubnetIds:          { default: "ECS Subnet IDs (? 2 AZs ? must have NAT Gateway)" }
+      ECSSecurityGroupId:    { default: "ECS Fargate Tasks Security Group ID" }
+      S3BucketName:        { default: "S3 Bucket Name" }
+      DBPasswordSecretArn: { default: "RDS Secret ARN (from Secrets Manager)" }
+      MWAAEnvName:         { default: "Amazon MWAA Environment Name" }
+      DagId:                { default: "Airflow DAG ID to trigger" }
+
+# ?????????????????????????????????????????????????????????????
+# Parameters
+# ?????????????????????????????????????????????????????????????
+Parameters:
+
+  # --- Networking ---------------------------------------------------
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: >
+      VPC in which the ECS Fargate service will be deployed.
+      Must have network connectivity to your MWAA environment.
+
+  ECSSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >
+      At least two PRIVATE subnets in different Availability Zones for ECS Fargate tasks.
+      These subnets must have a route to a NAT Gateway for outbound internet access
+      (ECR image pulls, Amazon Bedrock API, Secrets Manager).
+      Example: subnet-aaa11111, subnet-bbb22222
+
+  ECSSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: >
+      Security group for ECS Fargate tasks.
+      Must allow inbound TCP 5000 from MWAA worker security groups (for service discovery access).
+      Must allow outbound HTTPS (443) to reach Bedrock and Secrets Manager.
+
+  # --- S3 -----------------------------------------------------------
+  S3BucketName:
+    Type: String
+    Description: >
+      Name of your existing S3 bucket where SOP documents are uploaded and
+      pipeline outputs (artifacts) are stored.
+
+  DBPasswordSecretArn:
+    Type: String
+    Default: ""
+    Description: >
+      (Optional) ARN of a pre-existing AWS Secrets Manager secret containing RDS credentials.
+      The secret MUST contain these exact JSON keys:
+        DB_TYPE, DB_USER, DB_PASSWORD, DB_HOST, DB_PORT, DB_NAME
+      If provided, CloudFormation skips creating a new secret and uses this ARN directly.
+      If omitted, a new secret is created from the RDS parameters above.
+  
+  ClaudeModelId:
+    Type: String
+    Default: ""
+    Description: >
+      (Optional) ID of the Claude model to use for the SynthDilogQA API.
+      This is required if your application will call the Claude API for generating responses.
+        Format: <region>.anthropic.<model-name>:<version>
+  
+
+  # --- Container Image ----------------------------------------------
+  ContainerImageUri:
+    Type: String
+    Description: >
+      ECR image URI for the SynthDilogQA API container.
+      For AWS Marketplace deployments this URI is provided by AWS after listing approval
+      and points to the Marketplace-managed ECR registry.
+      Format: <account>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>
+
+  # --- Amazon MWAA --------------------------------------------------
+  MWAAEnvName:
+    Type: String
+    Description: >
+      Name of your Amazon MWAA environment that orchestrates the pipeline DAG.
+      The Lambda function uses this to obtain a temporary web login token and trigger a DAG run.
+
+  DagId:
+    Type: String
+    Default: sop_upload_synth
+    Description: >
+      Airflow DAG ID to trigger when a new SOP document is uploaded.
+      Must match the dag_id in your synthdilogqa.py file uploaded to the MWAA DAGs S3 bucket.
+
+  FlaskAppPort:
+    Type: Number
+    Default: 5000
+    Description: The port your Flask container listens on
+
+# ?????????????????????????????????????????????????????????????
+# Resources
+# ?????????????????????????????????????????????????????????????
+Resources:
+  # ==========================================
+  # 1. AWS CLOUD MAP (Service Discovery)
+  # ==========================================
+  HttpNamespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: mwaa-internal.local # The namespace
+ 
+  EcsServiceDiscoveryService:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: flask-app # The specific service name (Combined URL: flask-app.mwaa-internal.local)
+      NamespaceId: !Ref HttpNamespace
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
+
+
+  # ???????????????????????????????????????????????????????????
+  # 2. CLOUDWATCH LOG GROUPS
+  # ???????????????????????????????????????????????????????????
+  ECSLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${AWS::StackName}-sop-pipeline-api"
+      RetentionInDays: 30
+
+  LambdaDAGTriggerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-dag-trigger"
+      RetentionInDays: 14
+
+  LambdaS3NotificationHelperLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-s3-notification-helper"
+      RetentionInDays: 7
+
+  # ???????????????????????????????????????????????????????????
+  # 3. IAM ROLES
+  # ???????????????????????????????????????????????????????????
+
+  # ECS Task Execution Role ? pulls container image from ECR, writes logs
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "synthdilogqa-ecs-execution-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # ECS Task Role ? runtime IAM identity for the Flask API container.
+  # The container calls Secrets Manager itself (DBPasswordSecretArn pattern),
+  # so secretsmanager:GetSecretValue must be on the TASK role, not execution role.
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "synthdilogqa-ecs-task-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${S3BucketName}"
+                  - !Sub "arn:aws:s3:::${S3BucketName}/*"
+        - PolicyName: BedrockInvoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+        - PolicyName: SecretsManagerRead
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DBPasswordSecretArn
+          
+        - PolicyName: MwaaAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - airflow:CreateWebLoginToken
+                Resource: !Sub "arn:aws:airflow:${AWS::Region}:${AWS::AccountId}:role/Admin"
+
+        - PolicyName: MarketplaceMetering
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aws-marketplace:MeterUsage
+                Resource: "*"
+
+  # Lambda Execution Role ? trigger the MWAA DAG on S3 uploads
+  LambdaDAGTriggerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "synthdilogqa-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: MWAACreateToken
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: airflow:CreateWebLoginToken
+                Resource: !Sub "arn:aws:airflow:${AWS::Region}:${AWS::AccountId}:environment/${MWAAEnvName}"
+
+
+  # ???????????????????????????????????????????????????????????
+  # 5. ECS CLUSTER
+  # ???????????????????????????????????????????????????????????
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${AWS::StackName}-cluster"
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-cluster"
+
+  # ???????????????????????????????????????????????????????????
+  # 6. ECS TASK DEFINITION
+  #    DBPasswordSecretArn is passed as a plain env var
+  #    (the ARN itself is not sensitive). The container calls
+  #    Secrets Manager at runtime using the task role to fetch
+  #    the full credentials object.
+  # ???????????????????????????????????????????????????????????
+  ECSTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-sop-pipeline-task"
+      Cpu: "512"
+      Memory: "1024"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      ContainerDefinitions:
+        - Name: flask-api
+          Image: !Ref ContainerImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 5000
+              Protocol: tcp
+          # ?? Non-sensitive environment variables ?????????????????
+          Environment:
+            - Name: FLASK_APP
+              Value: flask_api.py
+            - Name: FLASK_ENV
+              Value: production
+            - Name: AWS_REGION
+              Value: !Sub "${AWS::Region}"
+            - Name: S3_BUCKET_NAME
+              Value: !Ref S3BucketName
+            # The application reads this ARN and calls Secrets Manager
+            # itself to retrieve DB_TYPE, DB_USER, DB_PASSWORD, DB_HOST,
+            # DB_PORT, DB_NAME from the secret JSON.
+            - Name: DB_PASSWORD_SECRET_ARN
+              Value: !Ref DBPasswordSecretArn
+            - Name: CLAUDE_MODEL_ID
+              Value: !Sub "${AWS::Region}.anthropic.claude-sonnet-4-5-20250929-v1:0"
+            # Cloud Map service discovery DNS name for the Flask API.
+            # Tasks register at flask-app.mwaa-internal.local:5000
+            - Name: API_BASE_URL
+              Value: "http://flask-app.mwaa-internal.local:5000"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ECSLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+  # ???????????????????????????????????????????????????????????
+  # 7. ECS SERVICE
+  #    Registers tasks with Cloud Map for DNS-based discovery.
+  #    MWAA workers reach the Flask API via flask-app.mwaa-internal.local.
+  # ???????????????????????????????????????????????????????????
+  ECSService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${AWS::StackName}-sop-pipeline-service"
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref ECSTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - !Ref ECSSecurityGroupId
+          Subnets: !Ref ECSSubnetIds
+      ServiceRegistries:
+        - RegistryArn: !GetAtt EcsServiceDiscoveryService.Arn
+      HealthCheckGracePeriodSeconds: 60
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-sop-pipeline-service"
+
+  # ???????????????????????????????????????????????????????????
+  # 8. LAMBDA ? DAG TRIGGER
+  #    Triggered by S3 PUT events on SOPInputPrefix.
+  #    Obtains an MWAA web login token, then calls the Airflow
+  #    REST API to start a DAG run, passing bucket/key/api_base_url
+  #    as DAG conf so the DAG can call the Flask API.
+  # ???????????????????????????????????????????????????????????
+  DAGTriggerLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaDAGTriggerLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-dag-trigger"
+      Description: "Triggers the SynthDilogQA MWAA DAG when a SOP document is uploaded to S3."
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaDAGTriggerRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Environment:
+        Variables:
+          DAG_ID: !Ref DagId
+          MWAA_ENV_NAME: !Ref MWAAEnvName
+          # Cloud Map DNS name: tasks register at flask-app.mwaa-internal.local:5000
+          # MWAA workers (in same VPC) resolve and reach the Flask API via service discovery.
+          API_BASE_URL: "http://flask-app.mwaa-internal.local:5000"
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import urllib.request
+          import urllib.error
+          import urllib.parse
+          import os
+          from http.cookiejar import CookieJar
+
+          mwaa = boto3.client("mwaa")
+
+          def lambda_handler(event, context):
+              try:
+                  # Extract S3 event
+                  record = event['Records'][0]
+                  bucket = record['s3']['bucket']['name']
+                  key = record['s3']['object']['key']
+
+                  # Idempotent run_id ? sanitize for Airflow dag_run_id (no colons or slashes)
+                  raw_id = f"{bucket}_{key}".replace("/", "_").replace(".", "-")
+                  run_id = f"s3_trigger_{raw_id[:80]}_{context.aws_request_id[:8]}"
+
+                  dag_id = os.environ["DAG_ID"]
+                  env_name = os.environ["MWAA_ENV_NAME"]
+                  # Cloud Map service discovery DNS: tasks register at flask-app.mwaa-internal.local:5000
+                  api_base_url = os.environ.get("API_BASE_URL", "http://flask-app.mwaa-internal.local:5000")
+
+                  conf = {
+                      "run_id": run_id,
+                      "bucket_name": bucket,
+                      "object_key": key,
+                      "api_base_url": api_base_url
+                  }
+
+                  # Step 1: Get web login token
+                  response = mwaa.create_web_login_token(Name=env_name)
+                  webserver = response["WebServerHostname"]
+                  web_token = response["WebToken"]
+
+                  # Step 2: Create opener with cookie support
+                  cj = CookieJar()
+                  opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+                  # Step 3: Exchange token for session cookie (form-encoded, NOT JSON)
+                  login_url = f"https://{webserver}/aws_mwaa/login"
+                  login_data = urllib.parse.urlencode({"token": web_token}).encode("utf-8")
+                  login_req = urllib.request.Request(
+                      login_url,
+                      data=login_data,
+                      headers={"Content-Type": "application/x-www-form-urlencoded"},
+                      method="POST"
+                  )
+                  opener.open(login_req)
+
+                  # Step 4: Trigger DAG via REST API using session cookie
+                  dag_run_url = f"https://{webserver}/api/v1/dags/{dag_id}/dagRuns"
+
+                  payload = json.dumps({
+                      "dag_run_id": run_id,
+                      "conf": conf
+                  }).encode("utf-8")
+
+                  dag_req = urllib.request.Request(
+                      dag_run_url,
+                      data=payload,
+                      headers={"Content-Type": "application/json"},
+                      method="POST"
+                  )
+
+                  response = opener.open(dag_req, timeout=10)
+                  response_body = json.loads(response.read().decode("utf-8"))
+
+                  print(json.dumps({
+                      "message": "DAG triggered successfully",
+                      "dag_run_id": response_body.get("dag_run_id"),
+                      "state": response_body.get("state")
+                  }))
+
+                  return {
+                      "statusCode": 200,
+                      "body": json.dumps(response_body)
+                  }
+
+              except urllib.error.HTTPError as e:
+                  error_body = e.read().decode()
+                  print(f"HTTP Error: {error_body}")
+                  raise
+
+              except Exception as e:
+                  print(f"ERROR: {str(e)}")
+                  raise
+
+  # Allow S3 to invoke the DAG trigger Lambda
+  DAGTriggerLambdaS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt DAGTriggerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${S3BucketName}"
+      SourceAccount: !Ref AWS::AccountId
